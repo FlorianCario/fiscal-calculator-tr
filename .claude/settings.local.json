@@ -8,7 +8,20 @@
       "Bash(npm install *)",
       "Bash(git init *)",
       "Bash(git add *)",
-      "Bash(git commit -m ' *)"
+      "Bash(git commit -m ' *)",
+      "Bash(npm start *)",
+      "Bash(command -v magick)",
+      "Bash(magick --version)",
+      "Bash(brew install *)",
+      "Bash(magick -size 1024x1024 'xc:#03030a' '\\(' -size 1024x1024 xc:none -fill '#0d0d1a' -draw 'roundrectangle 60,60 964,964 120,120' '\\)' -composite '\\(' -size 1024x1024 xc:none -fill none -strokewidth 3 -stroke '#B3F800' -draw 'roundrectangle 60,60 964,964 120,120' '\\)' -composite '\\(' -size 600x600 xc:none -fill '#1a1a2e' -draw 'roundrectangle 0,0 600,600 80,80' -fill '#B3F800' -font Helvetica-Bold -pointsize 420 -gravity center -annotate 0 € '\\)' -gravity center -composite '\\(' -size 1024x1024 xc:none -fill none -strokewidth 2 -stroke '#B3F80030' -draw 'line 200,780 350,580' -draw 'line 350,580 500,660' -draw 'line 500,660 650,440' -draw 'line 650,440 800,320' '\\)' -composite /Users/floriancario/Claude-Code/Fiscal_Calculator/assets/icon_1024.png)",
+      "Bash(magick identify *)",
+      "Bash(magick -list font)",
+      "Bash(fc-list)",
+      "Bash(magick -size 1024x1024 'xc:#03030a' '\\(' -size 1024x1024 xc:none -fill '#0e0e1c' -draw 'roundrectangle 50,50 974,974 140,140' '\\)' -composite '\\(' -size 1024x1024 xc:none -fill none -strokewidth 4 -stroke '#B3F80060' -draw 'roundrectangle 50,50 974,974 140,140' '\\)' -composite '\\(' -size 1024x1024 xc:none -fill '#B3F80018' -draw 'roundrectangle 212,212 812,812 80,80' '\\)' -composite '\\(' -size 1024x1024 xc:none -fill '#B3F800' -font /System/Library/Fonts/Helvetica.ttc -pointsize 500 -gravity center -annotate 0 € '\\)' -composite /Users/floriancario/Claude-Code/Fiscal_Calculator/assets/icon_1024.png)",
+      "Bash(echo \"✓ $\\(magick identify -format '%wx%h' /Users/floriancario/Claude-Code/Fiscal_Calculator/assets/icon_1024.png\\)\")",
+      "Bash(npm run *)",
+      "Bash(gh run *)",
+      "Bash(git push *)"
     ]
   }
 }

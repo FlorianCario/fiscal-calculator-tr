@@ -1,0 +1,28 @@
+{
+  "name": "fiscal-calculator-tr",
+  "version": "1.0.0",
+  "description": "Calculateur fiscal pour investisseurs français — import CSV Trade Republic",
+  "main": "main.js",
+  "author": "Florian Cario",
+  "license": "MIT",
+  "scripts": {
+    "start": "electron .",
+    "build": "electron-builder",
+    "build:mac": "electron-builder --mac",
+    "build:win": "electron-builder --win"
+  },
+  "build": {
+    "appId": "com.floriancario.fiscal-calculator-tr",
+    "productName": "Fiscal Calculator TR",
+    "directories": { "output": "dist" },
+    "mac": { "category": "public.app-category.finance" },
+    "files": ["main.js", "preload.js", "renderer/**/*", "node_modules/**/*"]
+  },
+  "devDependencies": {
+    "electron": "^42.3.3",
+    "electron-builder": "^26.15.0"
+  },
+  "dependencies": {
+    "papaparse": "^5.5.3"
+  }
+}

@@ -1,0 +1,1042 @@
+<!DOCTYPE html>
+<html lang="fr" class="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Calculateur Fiscal — Trade Republic</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>tailwind.config={darkMode:'class'}</script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/PapaParse/5.4.1/papaparse.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <style>
+    *{box-sizing:border-box}
+    ::-webkit-scrollbar{width:5px;height:5px}
+    ::-webkit-scrollbar-track{background:#0a0a0f}
+    ::-webkit-scrollbar-thumb{background:#374151;border-radius:3px}
+    ::-webkit-scrollbar-thumb:hover{background:#4b5563}
+    body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif}
+    .tr-accent{color:#B3F800}
+    .tr-bg{background:#B3F800}
+    .tr-border{border-color:#B3F800}
+    th[data-sort]{cursor:pointer;user-select:none}
+    th[data-sort]:hover{color:#B3F800}
+    .fade-in{animation:fadeIn .15s ease}
+    @keyframes fadeIn{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+  </style>
+</head>
+<body class="bg-gray-950 text-gray-100 min-h-screen">
+<div id="root"></div>
+<script type="text/babel">
+const {useState,useEffect,useCallback,useMemo,useRef,memo} = React;
+
+// ── CONSTANTS ────────────────────────────────────────────────────────────────
+const SKIP = new Set(['TRANSFER_IN','TRANSFER_OUT','CUSTOMER_INPAYMENT','CUSTOMER_OUTPAYMENT',
+  'INTEREST','SAVINGS_INTEREST','CARD_TRANSACTION','ROUND_UP','SAVINGS_PAYOUT',
+  'INTEREST_PAYOUT','REFERRAL_REWARD']);
+const ACC = '#B3F800';
+
+// ── FORMATTERS ───────────────────────────────────────────────────────────────
+const fmt  = n => new Intl.NumberFormat('fr-FR',{style:'currency',currency:'EUR',minimumFractionDigits:2}).format(n??0);
+const fmtN = (n,d=4) => (+(n??0)).toFixed(d);
+const clr  = n => n>0?'text-green-400':n<0?'text-red-400':'text-gray-500';
+const clrBg= n => n>0?'bg-green-900/20 text-green-400 border border-green-800':n<0?'bg-red-900/20 text-red-400 border border-red-800':'bg-gray-800 text-gray-400';
+
+// ── CSV PARSER ───────────────────────────────────────────────────────────────
+function parseCSV(text) {
+  const r = Papa.parse(text,{header:true,skipEmptyLines:true,dynamicTyping:false});
+  return r.data.map(row=>{
+    const raw = (row.datetime||row.date||'');
+    const date = raw.includes('T')?raw.split('T')[0]:raw.substring(0,10);
+    const year = date?parseInt(date):null;
+    return {
+      datetime:raw, date, year,
+      accountType:(row.account_type||'').trim(),
+      type:(row.type||'').trim(),
+      assetClass:(row.asset_class||'').trim(),
+      name:(row.name||'').trim(),
+      symbol:(row.symbol||'').trim(),
+      shares:parseFloat(row.shares)||0,
+      price:parseFloat(row.price)||0,
+      amount:parseFloat(row.amount)||0,
+      fee:parseFloat(row.fee)||0,
+      tax:parseFloat(row.tax)||0,
+      currency:(row.currency||'EUR').trim(),
+      description:(row.description||'').trim(),
+      transactionId:(row.transaction_id||'').trim(),
+    };
+  }).filter(t=>t.date&&t.year>=2000&&t.year<=2035);
+}
+
+// ── FIFO ENGINE ──────────────────────────────────────────────────────────────
+function fifoCalc(txs) {
+  const lots={}, sales=[], dividends=[];
+  const sorted=[...txs].sort((a,b)=>(a.datetime||a.date).localeCompare(b.datetime||b.date));
+
+  for(const tx of sorted){
+    if(SKIP.has(tx.type)) continue;
+
+    if(tx.type==='BUY'){
+      if(!lots[tx.symbol]) lots[tx.symbol]=[];
+      const cost = Math.abs(tx.amount)+Math.abs(tx.fee);
+      const pps  = tx.shares>0 ? cost/tx.shares : 0;
+      lots[tx.symbol].push({shares:tx.shares, pps, date:tx.date, name:tx.name});
+
+    } else if(tx.type==='SELL'){
+      if(!lots[tx.symbol]) lots[tx.symbol]=[];
+      let rem = Math.abs(tx.shares);
+      let costBasis=0;
+      const q = lots[tx.symbol];
+      while(rem>0.00001 && q.length>0){
+        const lot=q[0];
+        const take=Math.min(rem,lot.shares);
+        costBasis+=take*lot.pps;
+        lot.shares-=take; rem-=take;
+        if(lot.shares<0.00001) q.shift();
+      }
+      const netProceeds = tx.amount+tx.fee; // fee negative
+      const soldShares  = Math.abs(tx.shares);
+      sales.push({
+        date:tx.date, year:tx.year,
+        symbol:tx.symbol, name:tx.name,
+        shares:soldShares,
+        pru: soldShares>0 ? costBasis/soldShares : 0,
+        netProceeds, costBasis,
+        pnl: netProceeds-costBasis,
+        fee:tx.fee, assetClass:tx.assetClass,
+        incomplete: rem>0.001,
+        transactionId:tx.transactionId,
+      });
+
+    } else if(tx.type==='DIVIDEND'){
+      dividends.push({
+        date:tx.date, year:tx.year,
+        symbol:tx.symbol, name:tx.name,
+        amount:tx.amount, tax:tx.tax,
+        assetClass:tx.assetClass,
+        transactionId:tx.transactionId,
+      });
+    }
+  }
+  return {sales, dividends, lots};
+}
+
+// ── CTO CALCULATION ──────────────────────────────────────────────────────────
+function calcCTO(txs, tmi){
+  const stockTxs  = txs.filter(t=>t.accountType==='DEFAULT'&&t.assetClass!=='CRYPTO');
+  const cryptoTxs = txs.filter(t=>t.accountType==='DEFAULT'&&t.assetClass==='CRYPTO');
+  const stock  = fifoCalc(stockTxs);
+  const crypto = fifoCalc(cryptoTxs);
+  const r=tmi/100;
+
+  const allYears=new Set([
+    ...stock.sales.map(s=>s.year), ...stock.dividends.map(d=>d.year),
+    ...crypto.sales.map(s=>s.year),
+  ].filter(Boolean));
+
+  const byYear={};
+  // MV carry-forward
+  let carryMV=0;
+  const carries={};
+
+  for(const yr of [...allYears].sort()){
+    const ss=stock.sales.filter(s=>s.year===yr);
+    const ds=stock.dividends.filter(d=>d.year===yr);
+    const cs=crypto.sales.filter(s=>s.year===yr);
+
+    const pv=ss.filter(s=>s.pnl>0).reduce((a,s)=>a+s.pnl,0);
+    const mv=ss.filter(s=>s.pnl<0).reduce((a,s)=>a+s.pnl,0);
+    const netPV=pv+mv;
+    const netPVAfterCarry = Math.max(0, netPV + carryMV);
+    const newCarry = netPV<0 ? Math.min(0, carryMV+netPV) : Math.max(0, carryMV-pv);
+
+    const divs=ds.reduce((a,d)=>a+d.amount,0);
+    const withholding=ds.reduce((a,d)=>a+Math.abs(d.tax),0);
+
+    const cpv=cs.filter(s=>s.pnl>0).reduce((a,s)=>a+s.pnl,0);
+    const cmv=cs.filter(s=>s.pnl<0).reduce((a,s)=>a+s.pnl,0);
+    const cnet=cpv+cmv;
+
+    // PFU
+    const taxPFUStock = Math.max(0,netPVAfterCarry)*0.30 + divs*0.30;
+    const cAbove = Math.max(0,cnet-305);
+    const taxPFUCrypto = cAbove*0.30;
+    const taxPFU = taxPFUStock+taxPFUCrypto;
+
+    // Barème
+    const irPV    = Math.max(0,netPVAfterCarry)*r;
+    const psPV    = Math.max(0,netPVAfterCarry)*0.172;
+    const irDiv   = divs*0.60*r;
+    const psDiv   = divs*0.172;
+    const taxBareme = irPV+psPV+irDiv+psDiv+taxPFUCrypto;
+
+    carries[yr] = {before:carryMV, after:newCarry};
+    carryMV = newCarry;
+
+    byYear[yr]={
+      year:yr, sales:ss, dividends:ds, cryptoSales:cs,
+      pv, mv, netPV, netPVAfterCarry, divs, withholding,
+      cpv, cmv, cnet,
+      taxPFU, taxBareme, taxPFUStock, taxPFUCrypto,
+      carryMV:carries[yr],
+    };
+  }
+  return {byYear, stockLots:stock.lots, cryptoLots:crypto.lots};
+}
+
+// ── PEA CALCULATION ──────────────────────────────────────────────────────────
+function calcPEA(txs, peaOpenDate){
+  const all=txs.filter(t=>t.accountType==='PEA');
+  const sorted=[...all].sort((a,b)=>a.date.localeCompare(b.date));
+  const detectedOpen=sorted[0]?.date||null;
+  const openDate=peaOpenDate||detectedOpen;
+
+  const deposits=all.filter(t=>t.type==='CUSTOMER_INPAYMENT').reduce((a,t)=>a+t.amount,0);
+  const withdrawals=all.filter(t=>t.type==='CUSTOMER_OUTPAYMENT').reduce((a,t)=>a+Math.abs(t.amount),0);
+  const {sales,dividends,lots}=fifoCalc(all);
+
+  const ageYears=openDate?(Date.now()-new Date(openDate).getTime())/(365.25*86400000):null;
+  const mature=ageYears!==null&&ageYears>=5;
+  const realizedPnl=sales.reduce((a,s)=>a+s.pnl,0);
+  const totalDivs=dividends.reduce((a,d)=>a+d.amount,0);
+
+  const allYears=new Set([...sales.map(s=>s.year),...dividends.map(d=>d.year)].filter(Boolean));
+  const byYear={};
+  for(const yr of allYears){
+    const ss=sales.filter(s=>s.year===yr);
+    const ds=dividends.filter(d=>d.year===yr);
+    byYear[yr]={year:yr,sales:ss,dividends:ds,pnl:ss.reduce((a,s)=>a+s.pnl,0),divs:ds.reduce((a,d)=>a+d.amount,0)};
+  }
+  return {openDate,detectedOpen,ageYears,mature,deposits,withdrawals,netDeposits:deposits-withdrawals,
+    sales,dividends,lots,byYear,realizedPnl,totalDivs};
+}
+
+// ── EXPORT ───────────────────────────────────────────────────────────────────
+function doExport(rows, filename){
+  const csv=Papa.unparse(rows);
+  const blob=new Blob(['﻿'+csv],{type:'text/csv;charset=utf-8'});
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(blob); a.download=filename; a.click();
+}
+
+// ── SORT HOOK ────────────────────────────────────────────────────────────────
+function useSort(data, defKey='date', defDir='desc'){
+  const [sort,setSort]=useState({key:defKey,dir:defDir});
+  const toggle=k=>setSort(s=>({key:k,dir:s.key===k&&s.dir==='asc'?'desc':'asc'}));
+  const sorted=useMemo(()=>{
+    if(!sort.key) return data;
+    return [...data].sort((a,b)=>{
+      const av=a[sort.key],bv=b[sort.key];
+      const c=typeof av==='number'?av-bv:String(av||'').localeCompare(String(bv||''));
+      return sort.dir==='asc'?c:-c;
+    });
+  },[data,sort]);
+  const arr=k=>sort.key===k?(sort.dir==='asc'?' ↑':' ↓'):'';
+  return {sorted,toggle,arr};
+}
+
+// ── UI ATOMS ─────────────────────────────────────────────────────────────────
+const Badge=({children,color='gray'})=>{
+  const c={gray:'bg-gray-800 text-gray-300',green:'bg-green-900/30 text-green-400 border border-green-800',
+    red:'bg-red-900/30 text-red-400 border border-red-800',
+    yellow:'bg-yellow-900/30 text-yellow-400 border border-yellow-800',
+    blue:'bg-blue-900/30 text-blue-400 border border-blue-800'};
+  return <span className={`inline-flex px-1.5 py-0.5 rounded text-xs font-medium ${c[color]||c.gray}`}>{children}</span>;
+};
+
+const Card=({title,children,className=''})=>(
+  <div className={`bg-gray-900 rounded-xl border border-gray-800 ${className}`}>
+    {title&&<div className="px-5 py-3 border-b border-gray-800 text-sm font-semibold text-gray-200">{title}</div>}
+    <div className="p-5">{children}</div>
+  </div>
+);
+
+const Stat=({label,value,sub,color})=>(
+  <div className="bg-gray-800/50 rounded-lg p-3 border border-gray-800">
+    <div className="text-xs text-gray-500 mb-1">{label}</div>
+    <div className={`text-base font-bold truncate ${color||'text-white'}`}>{value}</div>
+    {sub&&<div className="text-xs text-gray-500 mt-0.5">{sub}</div>}
+  </div>
+);
+
+const Th=({children,k,s,className=''})=>(
+  <th data-sort={k||''} onClick={k?()=>s.toggle(k):undefined}
+    className={`px-3 py-2 text-left text-xs font-medium text-gray-400 uppercase tracking-wider whitespace-nowrap
+      ${k?'cursor-pointer hover:text-yellow-400 select-none':''} ${className}`}>
+    {children}{k&&s.arr(k)}
+  </th>
+);
+const Td=({children,className=''})=><td className={`px-3 py-2 text-sm ${className}`}>{children}</td>;
+
+const EmptyRow=({cols,msg='Aucune donnée'})=>(
+  <tr><td colSpan={cols} className="text-center py-10 text-gray-600 text-sm">{msg}</td></tr>
+);
+
+// ── IMPORT TAB ───────────────────────────────────────────────────────────────
+function ImportTab({onImport,transactions}){
+  const [drag,setDrag]=useState(false);
+  const [err,setErr]=useState(null);
+  const ref=useRef();
+
+  const process=useCallback(text=>{
+    try{
+      const txs=parseCSV(text);
+      if(!txs.length){setErr('Aucune transaction trouvée. Vérifiez le format CSV.');return;}
+      onImport(txs); setErr(null);
+    }catch(e){setErr('Erreur de parsing : '+e.message);}
+  },[onImport]);
+
+  const readFile=f=>{if(!f)return;const r=new FileReader();r.onload=e=>process(e.target.result);r.readAsText(f,'UTF-8');};
+  const onDrop=e=>{e.preventDefault();setDrag(false);readFile(e.dataTransfer.files[0]);};
+
+  const stats=useMemo(()=>{
+    if(!transactions.length) return null;
+    const dates=transactions.map(t=>t.date).filter(Boolean).sort();
+    return {
+      total:transactions.length,
+      from:dates[0], to:dates[dates.length-1],
+      accounts:[...new Set(transactions.map(t=>t.accountType))].filter(Boolean),
+      years:[...new Set(transactions.map(t=>t.year).filter(Boolean))].sort(),
+      types:[...new Set(transactions.map(t=>t.type))].filter(Boolean).sort(),
+    };
+  },[transactions]);
+
+  return(
+    <div className="space-y-5 max-w-2xl mx-auto fade-in">
+      <div
+        className={`border-2 border-dashed rounded-2xl p-14 text-center transition-all cursor-pointer
+          ${drag?'border-yellow-400 bg-yellow-400/5':'border-gray-800 hover:border-gray-600 hover:bg-gray-900/30'}`}
+        onDragOver={e=>{e.preventDefault();setDrag(true)}}
+        onDragLeave={()=>setDrag(false)} onDrop={onDrop}
+        onClick={()=>ref.current?.click()}>
+        <input ref={ref} type="file" accept=".csv" className="hidden" onChange={e=>readFile(e.target.files[0])}/>
+        <div className="text-5xl mb-4">📂</div>
+        <div className="text-lg font-semibold text-gray-200">Déposez votre export CSV Trade Republic</div>
+        <div className="text-sm text-gray-500 mt-1">ou cliquez pour sélectionner le fichier</div>
+        <div className="text-xs text-gray-600 mt-3">Fichier → Exporter les données (CSV) dans l'app Trade Republic</div>
+        {transactions.length>0&&<div className="mt-3 text-xs text-yellow-400 font-medium">✓ {transactions.length} transactions chargées — déposez pour remplacer</div>}
+      </div>
+
+      {err&&<div className="bg-red-900/30 border border-red-800 rounded-xl p-4 text-red-400 text-sm">{err}</div>}
+
+      {stats&&(
+        <Card title="Récapitulatif de l'import">
+          <div className="grid grid-cols-2 gap-3 mb-5">
+            <Stat label="Transactions importées" value={stats.total}/>
+            <Stat label="Période" value={stats.from} sub={`→ ${stats.to}`}/>
+          </div>
+          <div className="space-y-4">
+            <div>
+              <div className="text-xs text-gray-500 mb-2 uppercase tracking-wider">Comptes détectés</div>
+              <div className="flex gap-2 flex-wrap">
+                {stats.accounts.map(a=><Badge key={a} color={a==='PEA'?'green':'blue'}>{a}</Badge>)}
+              </div>
+            </div>
+            <div>
+              <div className="text-xs text-gray-500 mb-2 uppercase tracking-wider">Années fiscales</div>
+              <div className="flex gap-2 flex-wrap">
+                {stats.years.map(y=><Badge key={y}>{y}</Badge>)}
+              </div>
+            </div>
+            <div>
+              <div className="text-xs text-gray-500 mb-2 uppercase tracking-wider">Types de transactions</div>
+              <div className="flex gap-2 flex-wrap">
+                {stats.types.map(t=><Badge key={t}>{t}</Badge>)}
+              </div>
+            </div>
+          </div>
+        </Card>
+      )}
+    </div>
+  );
+}
+
+// ── YEAR PICKER ──────────────────────────────────────────────────────────────
+function YearPicker({years, value, onChange}){
+  return(
+    <div className="flex gap-1.5 flex-wrap">
+      <button onClick={()=>onChange('all')}
+        className="px-3 py-1.5 rounded-lg text-sm font-medium transition-all"
+        style={value==='all'?{background:ACC,color:'#111'}:{}}
+        data-inactive={value!=='all'}>
+        <span className={value!=='all'?'text-gray-400 hover:text-white':''}>Tout</span>
+      </button>
+      {years.map(y=>(
+        <button key={y} onClick={()=>onChange(y)}
+          className="px-3 py-1.5 rounded-lg text-sm font-medium transition-all"
+          style={value===y?{background:ACC,color:'#111'}:{}}>
+          <span className={value!==y?'text-gray-400 hover:text-white':''}>{y}</span>
+        </button>
+      ))}
+    </div>
+  );
+}
+
+// ── CTO TAB ──────────────────────────────────────────────────────────────────
+function CTOTab({transactions,tmi}){
+  const [year,setYear]=useState('all');
+  const [view,setView]=useState('sales');
+  const r=useMemo(()=>calcCTO(transactions,tmi),[transactions,tmi]);
+  const years=useMemo(()=>Object.keys(r.byYear).map(Number).sort((a,b)=>b-a),[r]);
+
+  const data=useMemo(()=>{
+    if(year==='all'){
+      return{
+        sales:Object.values(r.byYear).flatMap(y=>y.sales),
+        dividends:Object.values(r.byYear).flatMap(y=>y.dividends),
+        cryptoSales:Object.values(r.byYear).flatMap(y=>y.cryptoSales),
+      };
+    }
+    return r.byYear[year]||{sales:[],dividends:[],cryptoSales:[]};
+  },[r,year]);
+
+  const totals=useMemo(()=>{
+    const yrs=year==='all'?Object.values(r.byYear):[r.byYear[year]||{}];
+    return yrs.reduce((a,y)=>({
+      netPV:(a.netPV||0)+(y.netPV||0),
+      divs:(a.divs||0)+(y.divs||0),
+      cnet:(a.cnet||0)+(y.cnet||0),
+      taxPFU:(a.taxPFU||0)+(y.taxPFU||0),
+      taxBareme:(a.taxBareme||0)+(y.taxBareme||0),
+    }),{});
+  },[r,year]);
+
+  const ss=useSort(data.sales,'date');
+  const ds=useSort(data.dividends,'date');
+  const cs=useSort(data.cryptoSales,'date');
+
+  const portfolio=useMemo(()=>{
+    const agg={};
+    for(const [sym,lots] of Object.entries(r.stockLots)){
+      for(const lot of lots){
+        if(lot.shares<0.00001) continue;
+        if(!agg[sym]) agg[sym]={symbol:sym,name:lot.name,shares:0,totalCost:0,firstDate:lot.date};
+        agg[sym].shares+=lot.shares;
+        agg[sym].totalCost+=lot.shares*lot.pps;
+      }
+    }
+    return Object.values(agg).map(p=>({...p,pru:p.shares>0?p.totalCost/p.shares:0}));
+  },[r]);
+
+  const hasCTO=transactions.some(t=>t.accountType==='DEFAULT');
+  if(!hasCTO) return<div className="text-center text-gray-600 py-20 text-sm">Aucune transaction CTO (DEFAULT) dans le CSV importé.</div>;
+
+  const views=[{id:'sales',label:'Cessions'},{id:'dividends',label:'Dividendes'},{id:'crypto',label:'Crypto'},{id:'portfolio',label:'Portefeuille'}];
+
+  return(
+    <div className="space-y-5 fade-in">
+      {/* Controls */}
+      <div className="flex flex-wrap gap-3 items-start justify-between">
+        <YearPicker years={years} value={year} onChange={setYear}/>
+        <div className="flex gap-1 bg-gray-900 border border-gray-800 rounded-lg p-1">
+          {views.map(v=>(
+            <button key={v.id} onClick={()=>setView(v.id)}
+              className={`px-3 py-1.5 rounded-md text-sm transition-all ${view===v.id?'bg-gray-700 text-white':'text-gray-500 hover:text-gray-300'}`}>
+              {v.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* KPIs */}
+      <div className="grid grid-cols-2 md:grid-cols-5 gap-2">
+        <Stat label="PV nette actions/ETF" value={fmt(totals.netPV)} color={clr(totals.netPV)}/>
+        <Stat label="Dividendes bruts" value={fmt(totals.divs)} color="text-blue-400"/>
+        <Stat label="PV nette crypto" value={fmt(totals.cnet)} color={clr(totals.cnet)}/>
+        <Stat label="Impôt PFU 30%" value={fmt(totals.taxPFU)} color="text-orange-400"/>
+        <Stat label={`Impôt barème ${tmi}%`} value={fmt(totals.taxBareme)} color="text-orange-400"
+          sub={totals.taxPFU<=totals.taxBareme?'PFU optimal':'Barème optimal'}/>
+      </div>
+
+      {/* Sales */}
+      {view==='sales'&&(
+        <Card title={`Cessions actions/ETF — ${data.sales.length} opérations`}>
+          <div className="flex justify-end mb-3">
+            <button onClick={()=>doExport(ss.sorted.map(s=>({Date:s.date,Symbole:s.symbol,Nom:s.name,
+              Titres:s.shares.toFixed(4),'PRU €':s.pru.toFixed(4),'Produit net €':s.netProceeds.toFixed(2),
+              'Coût revient €':s.costBasis.toFixed(2),'PV_MV €':s.pnl.toFixed(2),
+              'Impôt PFU €':(s.pnl>0?s.pnl*0.30:0).toFixed(2)})),`CTO_cessions_${year}.csv`)}
+              className="text-xs px-3 py-1.5 bg-gray-800 rounded-lg text-gray-400 hover:text-white hover:bg-gray-700 transition-colors">
+              ⬇ Exporter CSV
+            </button>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full">
+              <thead className="border-b border-gray-800">
+                <tr>
+                  <Th k="date" s={ss}>Date</Th>
+                  <Th k="symbol" s={ss}>Titre</Th>
+                  <Th k="shares" s={ss}>Titres</Th>
+                  <Th k="pru" s={ss}>PRU (€)</Th>
+                  <Th k="netProceeds" s={ss}>Produit net</Th>
+                  <Th k="costBasis" s={ss}>Coût revient</Th>
+                  <Th k="pnl" s={ss}>PV / MV</Th>
+                  <Th>Impôt PFU</Th>
+                  <Th>Statut</Th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-gray-800/50">
+                {ss.sorted.map((s,i)=>(
+                  <tr key={i} className="hover:bg-gray-800/20">
+                    <Td className="text-gray-400 whitespace-nowrap">{s.date}</Td>
+                    <Td><div className="font-medium whitespace-nowrap">{s.symbol}</div>
+                        <div className="text-xs text-gray-600 truncate max-w-[160px]">{s.name}</div></Td>
+                    <Td className="whitespace-nowrap">{fmtN(s.shares,4)}</Td>
+                    <Td className="whitespace-nowrap">{fmt(s.pru)}</Td>
+                    <Td className="whitespace-nowrap">{fmt(s.netProceeds)}</Td>
+                    <Td className="whitespace-nowrap">{fmt(s.costBasis)}</Td>
+                    <Td className={`font-semibold whitespace-nowrap ${clr(s.pnl)}`}>{fmt(s.pnl)}</Td>
+                    <Td className="text-orange-400 whitespace-nowrap">{s.pnl>0?fmt(s.pnl*0.30):'—'}</Td>
+                    <Td>{s.incomplete?<Badge color="yellow">Partiel</Badge>:<Badge color="green">OK</Badge>}</Td>
+                  </tr>
+                ))}
+                {!ss.sorted.length&&<EmptyRow cols={9} msg="Aucune cession sur la période"/>}
+              </tbody>
+            </table>
+          </div>
+        </Card>
+      )}
+
+      {/* Dividends */}
+      {view==='dividends'&&(
+        <Card title={`Dividendes — ${data.dividends.length} versements`}>
+          <div className="overflow-x-auto">
+            <table className="w-full">
+              <thead className="border-b border-gray-800">
+                <tr>
+                  <Th k="date" s={ds}>Date</Th>
+                  <Th k="symbol" s={ds}>Titre</Th>
+                  <Th k="amount" s={ds}>Montant brut</Th>
+                  <Th k="tax" s={ds}>Retenue source</Th>
+                  <Th>Net perçu</Th>
+                  <Th>Impôt PFU 30%</Th>
+                  <Th>Classe</Th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-gray-800/50">
+                {ds.sorted.map((d,i)=>(
+                  <tr key={i} className="hover:bg-gray-800/20">
+                    <Td className="text-gray-400 whitespace-nowrap">{d.date}</Td>
+                    <Td><div className="font-medium">{d.symbol}</div>
+                        <div className="text-xs text-gray-600 truncate max-w-[160px]">{d.name}</div></Td>
+                    <Td className="text-blue-400 whitespace-nowrap">{fmt(d.amount)}</Td>
+                    <Td className="text-red-400 whitespace-nowrap">{d.tax!==0?fmt(d.tax):'—'}</Td>
+                    <Td className="whitespace-nowrap">{fmt(d.amount+d.tax)}</Td>
+                    <Td className="text-orange-400 whitespace-nowrap">{fmt(d.amount*0.30)}</Td>
+                    <Td><Badge>{d.assetClass||'—'}</Badge></Td>
+                  </tr>
+                ))}
+                {!ds.sorted.length&&<EmptyRow cols={7} msg="Aucun dividende sur la période"/>}
+              </tbody>
+            </table>
+          </div>
+        </Card>
+      )}
+
+      {/* Crypto */}
+      {view==='crypto'&&(
+        <Card title={`Cessions crypto — ${data.cryptoSales.length} opérations`}>
+          <div className="bg-yellow-900/20 border border-yellow-800 rounded-lg p-3 mb-4 text-xs text-yellow-300 leading-relaxed">
+            ⚠️ La méthode légale française (art. 150 VH bis CGI) calcule la PV proportionnellement à la valeur globale du portefeuille crypto, pas par actif.
+            Cet outil utilise FIFO par actif comme approximation. Consultez un expert fiscal pour votre déclaration 2086.
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full">
+              <thead className="border-b border-gray-800">
+                <tr>
+                  <Th k="date" s={cs}>Date</Th>
+                  <Th k="symbol" s={cs}>Actif</Th>
+                  <Th k="shares" s={cs}>Quantité</Th>
+                  <Th k="pru" s={cs}>PRU</Th>
+                  <Th k="netProceeds" s={cs}>Produit net</Th>
+                  <Th k="pnl" s={cs}>PV / MV</Th>
+                  <Th>Flat tax 30%</Th>
+                  <Th>Franchise 305€</Th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-gray-800/50">
+                {cs.sorted.map((s,i)=>{
+                  const yrNet=r.byYear[s.year]?.cnet??s.pnl;
+                  const exo=yrNet<=305;
+                  return(
+                    <tr key={i} className="hover:bg-gray-800/20">
+                      <Td className="text-gray-400 whitespace-nowrap">{s.date}</Td>
+                      <Td><div className="font-medium">{s.symbol}</div>
+                          <div className="text-xs text-gray-600 truncate max-w-[140px]">{s.name}</div></Td>
+                      <Td className="whitespace-nowrap">{fmtN(s.shares,6)}</Td>
+                      <Td className="whitespace-nowrap">{fmt(s.pru)}</Td>
+                      <Td className="whitespace-nowrap">{fmt(s.netProceeds)}</Td>
+                      <Td className={`font-semibold whitespace-nowrap ${clr(s.pnl)}`}>{fmt(s.pnl)}</Td>
+                      <Td className="text-orange-400 whitespace-nowrap">{(!exo&&s.pnl>0)?fmt(s.pnl*0.30):'—'}</Td>
+                      <Td><Badge color={exo?'green':'gray'}>{exo?'Exonéré':'Imposable'}</Badge></Td>
+                    </tr>
+                  );
+                })}
+                {!cs.sorted.length&&<EmptyRow cols={8} msg="Aucune cession crypto"/>}
+              </tbody>
+            </table>
+          </div>
+        </Card>
+      )}
+
+      {/* Portfolio */}
+      {view==='portfolio'&&(
+        <Card title="Portefeuille CTO — lots FIFO restants">
+          <div className="overflow-x-auto">
+            <table className="w-full">
+              <thead className="border-b border-gray-800">
+                <tr>
+                  <Th>Symbole</Th>
+                  <Th>Nom</Th>
+                  <Th>Titres détenus</Th>
+                  <Th>PRU moyen (€)</Th>
+                  <Th>Coût total (€)</Th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-gray-800/50">
+                {portfolio.map((p,i)=>(
+                  <tr key={i} className="hover:bg-gray-800/20">
+                    <Td className="font-semibold">{p.symbol}</Td>
+                    <Td className="text-gray-400 max-w-[200px] truncate">{p.name}</Td>
+                    <Td>{fmtN(p.shares,4)}</Td>
+                    <Td>{fmt(p.pru)}</Td>
+                    <Td>{fmt(p.totalCost)}</Td>
+                  </tr>
+                ))}
+                {!portfolio.length&&<EmptyRow cols={5} msg="Portefeuille vide (tout vendu)"/>}
+              </tbody>
+            </table>
+          </div>
+        </Card>
+      )}
+    </div>
+  );
+}
+
+// ── PEA TAB ──────────────────────────────────────────────────────────────────
+function PEATab({transactions,peaOpenDate,onDateChange}){
+  const [view,setView]=useState('summary');
+  const r=useMemo(()=>calcPEA(transactions,peaOpenDate),[transactions,peaOpenDate]);
+  const ss=useSort(r.sales,'date');
+  const ds=useSort(r.dividends,'date');
+
+  if(!transactions.some(t=>t.accountType==='PEA'))
+    return<div className="text-center text-gray-600 py-20 text-sm">Aucune transaction PEA dans le CSV importé.</div>;
+
+  const yearsData=Object.values(r.byYear).sort((a,b)=>b.year-a.year);
+
+  return(
+    <div className="space-y-5 fade-in">
+      {/* Settings */}
+      <Card title="Paramètres PEA">
+        <div className="flex flex-wrap gap-6 items-start">
+          <div>
+            <label className="block text-xs text-gray-500 mb-1.5">Date d'ouverture du PEA</label>
+            <input type="date" value={peaOpenDate||r.detectedOpen||''}
+              onChange={e=>onDateChange(e.target.value)}
+              className="bg-gray-800 border border-gray-700 rounded-lg px-3 py-2 text-sm text-white
+                focus:outline-none focus:border-yellow-500 transition-colors"/>
+            {!peaOpenDate&&r.detectedOpen&&
+              <div className="text-xs text-yellow-400 mt-1">Auto-détectée : {r.detectedOpen}</div>}
+          </div>
+          <div className="flex gap-3 flex-wrap">
+            <Stat label="Âge du PEA" value={r.ageYears?`${r.ageYears.toFixed(1)} ans`:'—'}
+              color={r.mature?'text-green-400':'text-yellow-400'}/>
+            <Stat label="Statut fiscal" value={r.mature?'≥ 5 ans ✓':'< 5 ans'}
+              color={r.mature?'text-green-400':'text-yellow-400'}
+              sub={r.mature?'IR exonéré — PS 17,2% à la sortie':'PFU 30% si retrait/clôture'}/>
+            <Stat label="Versements nets" value={fmt(r.netDeposits)}
+              sub={`${fmt(r.deposits)} versés / ${fmt(r.withdrawals)} retirés`}/>
+          </div>
+        </div>
+      </Card>
+
+      {/* KPIs */}
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+        <Stat label="PV réalisées (cumulé)" value={fmt(r.realizedPnl)} color={clr(r.realizedPnl)}
+          sub="Non imposées tant que dans le PEA"/>
+        <Stat label="Dividendes (cumulé)" value={fmt(r.totalDivs)} color="text-green-400"
+          sub="Exonérés d'IR dans le PEA"/>
+        <Stat label="Régime à la sortie (IR)" value={r.mature?'Exonéré':'PFU 12,8%'} color={r.mature?'text-green-400':'text-orange-400'}/>
+        <Stat label="PS à la sortie" value="17,2%" color="text-orange-400" sub="Toujours dûs sur les gains"/>
+      </div>
+
+      {/* View tabs */}
+      <div className="flex gap-1 bg-gray-900 border border-gray-800 rounded-lg p-1 w-fit">
+        {[{id:'summary',l:'Par année'},{id:'sales',l:'Cessions'},{id:'dividends',l:'Dividendes'}].map(v=>(
+          <button key={v.id} onClick={()=>setView(v.id)}
+            className={`px-3 py-1.5 rounded-md text-sm transition-all ${view===v.id?'bg-gray-700 text-white':'text-gray-500 hover:text-gray-300'}`}>
+            {v.l}
+          </button>
+        ))}
+      </div>
+
+      {view==='summary'&&(
+        <Card title="Récapitulatif annuel PEA">
+          <div className="bg-blue-900/20 border border-blue-800 rounded-lg p-3 mb-4 text-xs text-blue-300 leading-relaxed">
+            ℹ️ Dans un PEA, les gains et dividendes ne sont pas imposés annuellement. Ce tableau est purement informatif.
+            L'imposition n'intervient qu'au retrait ou à la clôture du plan.
+          </div>
+          <table className="w-full">
+            <thead className="border-b border-gray-800">
+              <tr>
+                <Th>Année</Th><Th>Cessions</Th><Th>PV/MV réalisée</Th><Th>Dividendes</Th><Th>Fiscalité annuelle</Th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-gray-800/50">
+              {yearsData.map(yr=>(
+                <tr key={yr.year} className="hover:bg-gray-800/20">
+                  <Td className="font-bold">{yr.year}</Td>
+                  <Td>{yr.sales.length}</Td>
+                  <Td className={`font-semibold ${clr(yr.pnl)}`}>{fmt(yr.pnl)}</Td>
+                  <Td className="text-blue-400">{fmt(yr.divs)}</Td>
+                  <Td><Badge color="green">Exonéré (PEA)</Badge></Td>
+                </tr>
+              ))}
+              {!yearsData.length&&<EmptyRow cols={5}/>}
+            </tbody>
+          </table>
+        </Card>
+      )}
+
+      {view==='sales'&&(
+        <Card title={`Cessions PEA — ${r.sales.length} opérations`}>
+          <div className="overflow-x-auto">
+            <table className="w-full">
+              <thead className="border-b border-gray-800">
+                <tr>
+                  <Th k="date" s={ss}>Date</Th>
+                  <Th k="symbol" s={ss}>Titre</Th>
+                  <Th k="shares" s={ss}>Titres</Th>
+                  <Th k="pru" s={ss}>PRU</Th>
+                  <Th k="netProceeds" s={ss}>Produit net</Th>
+                  <Th k="pnl" s={ss}>PV/MV</Th>
+                  <Th>Imposition</Th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-gray-800/50">
+                {ss.sorted.map((s,i)=>(
+                  <tr key={i} className="hover:bg-gray-800/20">
+                    <Td className="text-gray-400 whitespace-nowrap">{s.date}</Td>
+                    <Td><div className="font-medium">{s.symbol}</div>
+                        <div className="text-xs text-gray-600 truncate max-w-[160px]">{s.name}</div></Td>
+                    <Td className="whitespace-nowrap">{fmtN(s.shares,4)}</Td>
+                    <Td className="whitespace-nowrap">{fmt(s.pru)}</Td>
+                    <Td className="whitespace-nowrap">{fmt(s.netProceeds)}</Td>
+                    <Td className={`font-semibold whitespace-nowrap ${clr(s.pnl)}`}>{fmt(s.pnl)}</Td>
+                    <Td><Badge color="green">Exonéré (PEA)</Badge></Td>
+                  </tr>
+                ))}
+                {!ss.sorted.length&&<EmptyRow cols={7} msg="Aucune cession"/>}
+              </tbody>
+            </table>
+          </div>
+        </Card>
+      )}
+
+      {view==='dividends'&&(
+        <Card title={`Dividendes PEA — ${r.dividends.length} versements`}>
+          <div className="overflow-x-auto">
+            <table className="w-full">
+              <thead className="border-b border-gray-800">
+                <tr>
+                  <Th k="date" s={ds}>Date</Th>
+                  <Th k="symbol" s={ds}>Titre</Th>
+                  <Th k="amount" s={ds}>Montant</Th>
+                  <Th>Fiscalité</Th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-gray-800/50">
+                {ds.sorted.map((d,i)=>(
+                  <tr key={i} className="hover:bg-gray-800/20">
+                    <Td className="text-gray-400 whitespace-nowrap">{d.date}</Td>
+                    <Td><div className="font-medium">{d.symbol}</div>
+                        <div className="text-xs text-gray-600 truncate max-w-[180px]">{d.name}</div></Td>
+                    <Td className="text-green-400 whitespace-nowrap">{fmt(d.amount)}</Td>
+                    <Td><Badge color="green">Exonéré IR (PEA)</Badge></Td>
+                  </tr>
+                ))}
+                {!ds.sorted.length&&<EmptyRow cols={4} msg="Aucun dividende"/>}
+              </tbody>
+            </table>
+          </div>
+        </Card>
+      )}
+    </div>
+  );
+}
+
+// ── SUMMARY TAB ──────────────────────────────────────────────────────────────
+function SummaryTab({transactions,tmi,onTmi,peaOpenDate}){
+  const cto=useMemo(()=>calcCTO(transactions,tmi),[transactions,tmi]);
+  const pea=useMemo(()=>calcPEA(transactions,peaOpenDate),[transactions,peaOpenDate]);
+  const years=useMemo(()=>Object.keys(cto.byYear).map(Number).sort((a,b)=>a-b),[cto]);
+
+  const T=useMemo(()=>Object.values(cto.byYear).reduce((a,y)=>({
+    netPV:(a.netPV||0)+y.netPV,
+    divs:(a.divs||0)+y.divs,
+    cnet:(a.cnet||0)+y.cnet,
+    taxPFU:(a.taxPFU||0)+y.taxPFU,
+    taxBareme:(a.taxBareme||0)+y.taxBareme,
+    mv:(a.mv||0)+y.mv,
+  }),{}),[cto]);
+
+  const exportSummary=()=>doExport(years.map(yr=>{
+    const y=cto.byYear[yr];
+    return{Année:yr,'PV nette €':y.netPV.toFixed(2),'MV €':y.mv.toFixed(2),
+      'Dividendes €':y.divs.toFixed(2),'Crypto PV nette €':y.cnet.toFixed(2),
+      'Impôt PFU €':y.taxPFU.toFixed(2),[`Impôt barème ${tmi}% €`]:y.taxBareme.toFixed(2),
+      'Régime optimal':y.taxPFU<=y.taxBareme?'PFU':`Barème ${tmi}%`,
+      'MV reportable avant €':y.carryMV?.before?.toFixed(2)||'0',
+      'MV reportable après €':y.carryMV?.after?.toFixed(2)||'0',
+    };
+  }),'Résumé_fiscal_TR.csv');
+
+  return(
+    <div className="space-y-5 fade-in">
+      {/* TMI selector */}
+      <Card title="Paramètres de simulation">
+        <div className="flex flex-wrap gap-4 items-end justify-between">
+          <div>
+            <label className="block text-xs text-gray-500 mb-2">Tranche Marginale d'Imposition (TMI)</label>
+            <div className="flex gap-2 flex-wrap items-center">
+              {[0,11,30,41,45].map(t=>(
+                <button key={t} onClick={()=>onTmi(t)}
+                  className="px-3 py-1.5 rounded-lg text-sm font-medium transition-all"
+                  style={tmi===t?{background:ACC,color:'#111'}:{}}>
+                  <span className={tmi!==t?'text-gray-400 hover:text-white':''}>{t}%</span>
+                </button>
+              ))}
+              <div className="flex items-center gap-1">
+                <input type="number" min={0} max={45} value={tmi}
+                  onChange={e=>onTmi(Math.min(45,Math.max(0,parseInt(e.target.value)||0)))}
+                  className="w-16 bg-gray-800 border border-gray-700 rounded-lg px-2 py-1.5 text-sm text-center text-white
+                    focus:outline-none focus:border-yellow-500"/>
+                <span className="text-gray-500 text-sm">%</span>
+              </div>
+            </div>
+          </div>
+          <button onClick={exportSummary}
+            className="text-sm px-4 py-2 bg-gray-800 rounded-lg text-gray-300 hover:bg-gray-700 hover:text-white transition-colors">
+            ⬇ Exporter résumé CSV
+          </button>
+        </div>
+      </Card>
+
+      {/* Global KPIs */}
+      <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
+        <Stat label="PV nette totale CTO" value={fmt(T.netPV)} color={clr(T.netPV)}/>
+        <Stat label="Dividendes totaux CTO" value={fmt(T.divs)} color="text-blue-400"/>
+        <Stat label="PV nette crypto CTO" value={fmt(T.cnet)} color={clr(T.cnet)}/>
+        <Stat label="Impôt total (PFU 30%)" value={fmt(T.taxPFU)} color="text-orange-400"/>
+        <Stat label={`Impôt total (barème ${tmi}%)`} value={fmt(T.taxBareme)} color="text-orange-400"/>
+        <Stat label="Régime optimal" value={T.taxPFU<=T.taxBareme?'✓ PFU':`✓ Barème ${tmi}%`} color="text-yellow-400"
+          sub={`Économie estimée : ${fmt(Math.abs(T.taxPFU-T.taxBareme))}`}/>
+      </div>
+
+      {/* Yearly table */}
+      <Card title="Récapitulatif par année fiscale — CTO">
+        <div className="overflow-x-auto">
+          <table className="w-full">
+            <thead className="border-b border-gray-800">
+              <tr>
+                <Th>Année</Th>
+                <Th>PV nette</Th>
+                <Th>MV</Th>
+                <Th>Dividendes</Th>
+                <Th>Crypto net</Th>
+                <Th>Impôt PFU</Th>
+                <Th>Impôt barème</Th>
+                <Th>Optimal</Th>
+                <Th>MV reportable</Th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-gray-800/50">
+              {years.map(yr=>{
+                const y=cto.byYear[yr];
+                const best=y.taxPFU<=y.taxBareme?'PFU':`Barème ${tmi}%`;
+                return(
+                  <tr key={yr} className="hover:bg-gray-800/20">
+                    <Td className="font-bold">{yr}</Td>
+                    <Td className={`font-semibold whitespace-nowrap ${clr(y.netPV)}`}>{fmt(y.netPV)}</Td>
+                    <Td className="text-red-400 whitespace-nowrap">{y.mv<0?fmt(y.mv):'—'}</Td>
+                    <Td className="text-blue-400 whitespace-nowrap">{fmt(y.divs)}</Td>
+                    <Td className={`whitespace-nowrap ${clr(y.cnet)}`}>{fmt(y.cnet)}</Td>
+                    <Td className="text-orange-400 whitespace-nowrap">{fmt(y.taxPFU)}</Td>
+                    <Td className="text-orange-400 whitespace-nowrap">{fmt(y.taxBareme)}</Td>
+                    <Td>
+                      <Badge color={best==='PFU'?'blue':'yellow'}>{best}</Badge>
+                    </Td>
+                    <Td className="text-red-400 whitespace-nowrap">
+                      {y.carryMV?.after<0?fmt(y.carryMV.after):'—'}
+                    </Td>
+                  </tr>
+                );
+              })}
+              {!years.length&&<EmptyRow cols={9} msg="Importez un CSV pour voir le résumé fiscal"/>}
+              {years.length>0&&(
+                <tr className="border-t-2 border-gray-700 bg-gray-800/20">
+                  <Td className="font-bold text-white">TOTAL</Td>
+                  <Td className={`font-bold whitespace-nowrap ${clr(T.netPV)}`}>{fmt(T.netPV)}</Td>
+                  <Td className="font-bold text-red-400 whitespace-nowrap">{T.mv<0?fmt(T.mv):'—'}</Td>
+                  <Td className="font-bold text-blue-400 whitespace-nowrap">{fmt(T.divs)}</Td>
+                  <Td className={`font-bold whitespace-nowrap ${clr(T.cnet)}`}>{fmt(T.cnet)}</Td>
+                  <Td className="font-bold text-orange-400 whitespace-nowrap">{fmt(T.taxPFU)}</Td>
+                  <Td className="font-bold text-orange-400 whitespace-nowrap">{fmt(T.taxBareme)}</Td>
+                  <Td><Badge color={T.taxPFU<=T.taxBareme?'blue':'yellow'}>{T.taxPFU<=T.taxBareme?'PFU':`Barème ${tmi}%`}</Badge></Td>
+                  <Td>—</Td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </Card>
+
+      {/* PEA block */}
+      {transactions.some(t=>t.accountType==='PEA')&&(
+        <Card title="PEA — récapitulatif">
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">
+            <Stat label="PV réalisées (info)" value={fmt(pea.realizedPnl)} color={clr(pea.realizedPnl)}/>
+            <Stat label="Dividendes (exonérés IR)" value={fmt(pea.totalDivs)} color="text-green-400"/>
+            <Stat label="Âge du PEA" value={pea.ageYears?`${pea.ageYears.toFixed(1)} ans`:'—'}
+              color={pea.mature?'text-green-400':'text-yellow-400'}/>
+            <Stat label="Taxe si retrait aujourd'hui" value={pea.mature?'PS 17,2% seulement':'PFU 30%'}
+              color={pea.mature?'text-green-400':'text-orange-400'}/>
+          </div>
+          {pea.mature?(
+            <div className="bg-green-900/20 border border-green-800 rounded-lg p-3 text-sm text-green-300">
+              ✓ PEA de plus de 5 ans — plus-values exonérées d'IR. Seuls les prélèvements sociaux (17,2%) s'appliquent à la sortie.
+            </div>
+          ):(
+            <div className="bg-yellow-900/20 border border-yellow-800 rounded-lg p-3 text-sm text-yellow-300">
+              ⚠️ PEA de moins de 5 ans. Tout retrait partiel entraîne la clôture du plan et l'imposition au PFU (30%) de la plus-value globale.
+            </div>
+          )}
+        </Card>
+      )}
+
+      {/* Barème explanation */}
+      {tmi>0&&(
+        <Card title="Détail option barème progressif (CTO — actions/ETF)">
+          <div className="space-y-2 text-sm text-gray-400">
+            <div className="grid grid-cols-2 gap-x-6 gap-y-2 text-sm">
+              <div>PV nette imposable (après MV)</div>
+              <div className={`font-semibold ${clr(T.netPV)}`}>{fmt(Math.max(0,T.netPV))}</div>
+              <div>IR sur PV (TMI {tmi}%)</div>
+              <div className="text-orange-400">{fmt(Math.max(0,T.netPV)*tmi/100)}</div>
+              <div>PS sur PV (17,2%)</div>
+              <div className="text-orange-400">{fmt(Math.max(0,T.netPV)*0.172)}</div>
+              <div>Dividendes après abattement 40%</div>
+              <div className="text-blue-400">{fmt(T.divs*0.6)}</div>
+              <div>IR sur dividendes (TMI {tmi}% × 60%)</div>
+              <div className="text-orange-400">{fmt(T.divs*0.6*tmi/100)}</div>
+              <div>PS sur dividendes (17,2%)</div>
+              <div className="text-orange-400">{fmt(T.divs*0.172)}</div>
+              <div className="font-semibold text-white pt-2 border-t border-gray-800">Total estimé (barème)</div>
+              <div className="font-bold text-orange-400 pt-2 border-t border-gray-800">{fmt(T.taxBareme)}</div>
+            </div>
+            <p className="text-xs text-gray-600 mt-2">Note : La CSG déductible (6,8% sur les revenus du capital) est déductible du revenu imposable l'année suivante. Ce montant n'est pas intégré dans cette simulation.</p>
+          </div>
+        </Card>
+      )}
+
+      {/* Legal notes */}
+      <Card title="Avertissements et méthodologie">
+        <div className="space-y-1.5 text-xs text-gray-500 leading-relaxed">
+          <p>• <strong className="text-gray-400">PRU FIFO :</strong> les frais d'achat sont intégrés dans le prix de revient ; les frais de vente sont déduits du produit net.</p>
+          <p>• <strong className="text-gray-400">Moins-values (MV) :</strong> reportables 10 ans, imputables uniquement sur des PV de même nature (actions ↔ actions, crypto ↔ crypto). L'imputation est automatique dans le tableau année par année.</p>
+          <p>• <strong className="text-gray-400">Option barème :</strong> globale pour toute l'année, elle s'applique à l'ensemble des revenus de capitaux mobiliers et PV mobilières. La CSG déductible n'est pas incluse.</p>
+          <p>• <strong className="text-gray-400">Crypto (art. 150 VH bis CGI) :</strong> la méthode légale calcule la PV proportionnellement au portefeuille global — cet outil utilise FIFO par actif comme approximation.</p>
+          <p>• <strong className="text-gray-400">Données partielles :</strong> si votre CSV ne couvre pas tous les achats (historique incomplet), les PRU seront incorrects. Le statut "Partiel" signale ces cas.</p>
+          <p>• <strong className="text-gray-400">Cet outil est indicatif et non un conseil fiscal.</strong> Vérifiez avec un conseiller avant votre déclaration (formulaires 2074, 2047, 2086).</p>
+        </div>
+      </Card>
+    </div>
+  );
+}
+
+// ── APP ──────────────────────────────────────────────────────────────────────
+function App(){
+  const [tab,setTab]=useState('import');
+  const [transactions,setTransactions]=useState([]);
+  const [peaOpenDate,setPeaOpenDate]=useState('');
+  const [tmi,setTmi]=useState(30);
+
+  // localStorage persistence
+  useEffect(()=>{
+    try{
+      const s=localStorage.getItem('tr_fiscal_v2');
+      if(s){const d=JSON.parse(s);if(d.txs?.length){setTransactions(d.txs);setTab('summary');}if(d.pea)setPeaOpenDate(d.pea);if(d.tmi!==undefined)setTmi(d.tmi);}
+    }catch(e){}
+  },[]);
+
+  useEffect(()=>{
+    try{localStorage.setItem('tr_fiscal_v2',JSON.stringify({txs:transactions,pea:peaOpenDate,tmi}));}catch(e){}
+  },[transactions,peaOpenDate,tmi]);
+
+  const handleImport=useCallback(txs=>{setTransactions(txs);setTab('summary');},[]);
+  const hasTxs=transactions.length>0;
+  const hasPEA=hasTxs&&transactions.some(t=>t.accountType==='PEA');
+
+  const TABS=[
+    {id:'import',label:'📂 Import'},
+    {id:'cto',label:'CTO'},
+    {id:'pea',label:'PEA'},
+    {id:'summary',label:'Résumé fiscal'},
+  ];
+
+  return(
+    <div className="min-h-screen bg-gray-950">
+      {/* Header */}
+      <header className="border-b border-gray-800 bg-gray-900/60 backdrop-blur-sm sticky top-0 z-20">
+        <div className="max-w-7xl mx-auto px-4">
+          <div className="flex items-center h-13 py-2 gap-4">
+            {/* Logo */}
+            <div className="flex items-center gap-2 shrink-0">
+              <div className="w-6 h-6 rounded-full flex items-center justify-center font-black text-xs text-gray-900 shrink-0"
+                style={{background:ACC}}>€</div>
+              <div className="text-sm font-semibold text-white leading-tight hidden sm:block">
+                Fiscal<span className="text-gray-500 font-normal"> · Trade Republic</span>
+              </div>
+            </div>
+            {/* Nav */}
+            <nav className="flex gap-1 flex-1 overflow-x-auto">
+              {TABS.map(t=>(
+                <button key={t.id} onClick={()=>setTab(t.id)}
+                  disabled={!hasTxs&&t.id!=='import'}
+                  className="px-3 py-1.5 rounded-lg text-sm font-medium transition-all whitespace-nowrap
+                    disabled:opacity-25 disabled:cursor-not-allowed shrink-0"
+                  style={tab===t.id?{background:ACC,color:'#111'}:{}}>
+                  <span className={tab!==t.id?'text-gray-400 hover:text-white':''}>
+                    {t.label}{t.id==='pea'&&hasPEA&&tab!==t.id?<span className="ml-1 w-1.5 h-1.5 rounded-full bg-green-400 inline-block"/>:null}
+                  </span>
+                </button>
+              ))}
+            </nav>
+            {/* Clear */}
+            {hasTxs&&(
+              <button onClick={()=>{if(confirm('Effacer les données chargées ?')){setTransactions([]);setTab('import');}}}
+                className="shrink-0 text-xs text-gray-600 hover:text-red-400 transition-colors px-2 py-1">
+                Effacer
+              </button>
+            )}
+          </div>
+        </div>
+      </header>
+
+      {/* Content */}
+      <main className="max-w-7xl mx-auto px-4 py-6">
+        {tab==='import'&&<ImportTab onImport={handleImport} transactions={transactions}/>}
+        {tab==='cto'&&<CTOTab transactions={transactions} tmi={tmi}/>}
+        {tab==='pea'&&<PEATab transactions={transactions} peaOpenDate={peaOpenDate} onDateChange={setPeaOpenDate}/>}
+        {tab==='summary'&&<SummaryTab transactions={transactions} tmi={tmi} onTmi={setTmi} peaOpenDate={peaOpenDate}/>}
+      </main>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById('root')).render(<App/>);
+</script>
+</body>
+</html>
